@@ -1,6 +1,12 @@
 package br.com.mobileconnect;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.os.Build;
+import android.os.PersistableBundle;
+import android.os.SystemClock;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -29,7 +35,12 @@ public class MainActivity extends Activity {
     private WebView web;
     private EditText address;
     private TextView status;
-    private Button toggle;
+    private Button toggle, copyButton, shareButton;
+    private String pairingUrl;
+    private volatile boolean visible;
+    private long pauseDeadline;
+    private static final long PAUSE_LIMIT = 90000L;
+    private final Runnable expirePause = () -> { if (!visible && server != null) stopBridge(); };
     private Bridge server;
     private volatile String currentUrl = "https://example.com";
     private volatile boolean active = false;
@@ -40,13 +51,20 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(12,12,12,0);
         status = new TextView(this); status.setText("Conexão desligada. Use apenas rede própria e autorizada.");
         status.setTextIsSelectable(true); root.addView(status);
         toggle = new Button(this); toggle.setText("Iniciar conexão local"); root.addView(toggle);
         toggle.setOnClickListener(v -> { if(server != null) stopBridge(); else chooseNetwork(); });
+        LinearLayout actions = new LinearLayout(this);
+        copyButton = new Button(this); copyButton.setText("Copiar endereço");
+        shareButton = new Button(this); shareButton.setText("Compartilhar");
+        actions.addView(copyButton,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        actions.addView(shareButton,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
+        root.addView(actions); copyButton.setEnabled(false); shareButton.setEnabled(false);
+        copyButton.setOnClickListener(v -> copyAddress());
+        shareButton.setOnClickListener(v -> shareAddress());
         LinearLayout bar = new LinearLayout(this);
         address = new EditText(this); address.setSingleLine(true); address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI); address.setText(currentUrl);
         bar.addView(address,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1));
@@ -76,22 +94,74 @@ public class MainActivity extends Activity {
     }
     private void startBridge(String ip){
         byte[] bytes=new byte[24]; random.nextBytes(bytes); String token=android.util.Base64.encodeToString(bytes,android.util.Base64.URL_SAFE|android.util.Base64.NO_PADDING|android.util.Base64.NO_WRAP);
-        try { server=new Bridge(ip,token); server.start(5000,false); active=true; status.setText("Abra no PC (rede privada):\nhttp://"+ip+":"+PORT+"/#"+token+"\nMantenha esta tela aberta."); toggle.setText("Encerrar conexão"); }
+        try { server=new Bridge(ip,token); server.start(5000,false); active=true; pairingUrl="http://"+ip+":"+PORT+"/#"+token; pauseDeadline=0; updateConnectionUi(); }
         catch(Exception ex){ server=null; active=false; status.setText("Não foi possível iniciar: "+ex.getMessage()); }
     }
-    private void stopBridge(){ active=false; Bridge s=server; server=null; if(s!=null)s.stop(); status.setText("Conexão desligada."); toggle.setText("Iniciar conexão local"); }
-    @Override protected void onStop(){ super.onStop(); if(server!=null)stopBridge(); }
-    @Override protected void onDestroy(){ if(server!=null)stopBridge(); if(web!=null)web.destroy(); super.onDestroy(); }
+    private void updateConnectionUi(){
+        boolean connected=server!=null && pairingUrl!=null;
+        copyButton.setEnabled(connected); shareButton.setEnabled(connected);
+        if(connected){
+            status.setText("Abra no PC (rede privada):\n"+pairingUrl+"\nAo sair, a transmissão pausa por até 90 segundos.");
+            toggle.setText("Encerrar conexão");
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } else {
+            status.setText("Conexão desligada."); toggle.setText("Iniciar conexão local");
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
+    }
+    private void copyAddress(){
+        if(!active || pairingUrl==null)return;
+        ClipboardManager clipboard=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+        if(clipboard==null)return;
+        ClipData clip=ClipData.newPlainText("Endereço de conexão",pairingUrl);
+        if(Build.VERSION.SDK_INT>=33){
+            PersistableBundle extras=new PersistableBundle();
+            extras.putBoolean("android.content.extra.IS_SENSITIVE",true);
+            clip.getDescription().setExtras(extras);
+        }
+        clipboard.setPrimaryClip(clip);
+        Toast.makeText(this,"Endereço copiado. Não publique o código.",Toast.LENGTH_SHORT).show();
+    }
+    private void shareAddress(){
+        if(!active || pairingUrl==null)return;
+        new android.app.AlertDialog.Builder(this).setTitle("Compartilhar endereço privado?")
+            .setMessage("O endereço contém o código de acesso. Envie apenas para um dispositivo próprio e autorizado. A transmissão ficará pausada enquanto o aplicativo estiver fora da tela.")
+            .setNegativeButton("Cancelar",null).setPositiveButton("Compartilhar",(d,w)->{
+                if(!active || pairingUrl==null)return;
+                Intent intent=new Intent(Intent.ACTION_SEND); intent.setType("text/plain");
+                intent.putExtra(Intent.EXTRA_TEXT,pairingUrl);
+                startActivity(Intent.createChooser(intent,"Compartilhar endereço"));
+            }).show();
+    }
+    private void stopBridge(){
+        active=false; pauseDeadline=0; main.removeCallbacks(expirePause);
+        Bridge s=server; server=null; pairingUrl=null; if(s!=null)s.stop(); updateConnectionUi();
+    }
+    @Override protected void onResume(){
+        super.onResume();
+        main.removeCallbacks(expirePause);
+        if(server!=null && pauseDeadline!=0 && SystemClock.elapsedRealtime()>=pauseDeadline)stopBridge();
+        pauseDeadline=0; visible=true;
+    }
+    @Override protected void onPause(){
+        visible=false;
+        if(server!=null){
+            pauseDeadline=SystemClock.elapsedRealtime()+PAUSE_LIMIT;
+            main.removeCallbacks(expirePause); main.postDelayed(expirePause,PAUSE_LIMIT);
+        }
+        super.onPause();
+    }
+    @Override protected void onDestroy(){ visible=false; main.removeCallbacks(expirePause); if(server!=null)stopBridge(); if(web!=null)web.destroy(); super.onDestroy(); }
     private byte[] frame() throws Exception {
-        if(!active || !capturing.compareAndSet(false,true))throw new IOException("busy");
+        if(!active || !visible || !capturing.compareAndSet(false,true))throw new IOException("busy");
         CompletableFuture<Bitmap> f=new CompletableFuture<>();
         main.post(()->{
-            if(!active){ f.completeExceptionally(new IOException("closed")); return; }
+            if(!active || !visible){ f.completeExceptionally(new IOException("closed")); return; }
             try {
                 int[] loc=new int[2]; web.getLocationInWindow(loc); int w=web.getWidth(),h=web.getHeight();
                 if(w<=0||h<=0)throw new IOException("empty view");
                 float scale=Math.min(1f,900f/w); Bitmap b=Bitmap.createBitmap(Math.max(1,(int)(w*scale)),Math.max(1,(int)(h*scale)),Bitmap.Config.ARGB_8888);
-                PixelCopy.request(getWindow(),new Rect(loc[0],loc[1],loc[0]+w,loc[1]+h),b,result->{ if(result==PixelCopy.SUCCESS){ if(!f.complete(b))b.recycle(); }else{ b.recycle(); f.completeExceptionally(new IOException("capture failed")); } },main);
+                PixelCopy.request(getWindow(),new Rect(loc[0],loc[1],loc[0]+w,loc[1]+h),b,result->{ if(result==PixelCopy.SUCCESS && visible && active){ if(!f.complete(b))b.recycle(); }else{ b.recycle(); f.completeExceptionally(new IOException("capture failed")); } },main);
             }catch(Exception ex){f.completeExceptionally(ex);}
         });
         try{ Bitmap b=f.get(3,TimeUnit.SECONDS); try{ByteArrayOutputStream out=new ByteArrayOutputStream(); b.compress(Bitmap.CompressFormat.JPEG,75,out); return out.toByteArray();}finally{b.recycle();} }
@@ -99,7 +169,7 @@ public class MainActivity extends Activity {
     }
     private void command(JSONObject j){
         String type=j.optString("type");
-        main.post(()->{ if(!active)return; switch(type){
+        main.post(()->{ if(!active || !visible)return; switch(type){
             case "navigate": navigate(j.optString("url")); break;
             case "back": if(web.canGoBack())web.goBack(); break;
             case "forward": if(web.canGoForward())web.goForward(); break;
@@ -129,6 +199,7 @@ public class MainActivity extends Activity {
                 String path=s.getUri(); Method m=s.getMethod();
                 if(m==Method.GET && "/".equals(path)){try(InputStream in=getAssets().open("index.html")){return response(Response.Status.OK,"text/html; charset=utf-8",readAsset(in));}}
                 if(!token.equals(s.getHeaders().get("x-pair-token")))return response(Response.Status.UNAUTHORIZED,"text/plain","Pairing required");
+                if(!visible)return response(Response.Status.SERVICE_UNAVAILABLE,"text/plain","Session paused; return to Android app");
                 if(m==Method.GET && "/state".equals(path))return response(Response.Status.OK,"application/json",new JSONObject().put("url",currentUrl).toString());
                 if(m==Method.GET && "/frame".equals(path)){byte[] b=frame();return secure(newFixedLengthResponse(Response.Status.OK,"image/jpeg",new ByteArrayInputStream(b),b.length));}
                 if(m==Method.POST && "/command".equals(path)){
